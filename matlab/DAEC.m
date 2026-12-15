@@ -241,14 +241,24 @@ classdef DAEC < handle
                         nbytes = nvals* 16;
                     end
                 case 6 % string
-                    char_val = char(value);
-                    % Ensure null termination
-                    if isempty(char_val) || char_val(end) ~= char(0)
-                        char_val = [char_val, char(0)];
+                    if ischar(value) || isscalar(value)
+                        char_val = char(value);
+                        % Ensure null termination
+                        if isempty(char_val) || char_val(end) ~= char(0)
+                            char_val = [char_val, char(0)];
+                        end
+                        val_ptr = libpointer('cstring', char_val);
+                        nbytes = length(char_val);
+                    else
+                        % an array of strings (store_matrix passes value(:))
+                        bytes = DAEC.pack_strings(value);
+                        nbytes = numel(bytes);
+                        if nbytes == 0
+                            val_ptr = libpointer();
+                        else
+                            val_ptr = libpointer('uint8Ptr', bytes);
+                        end
                     end
-                    val_ptr = libpointer('cstring', char_val);
-                    nbytes = length(char_val);
-                    % todo: vector of strings?
                 otherwise
                     if isfloat(value) && isscalar(value)
                         type = 4;
@@ -257,6 +267,32 @@ classdef DAEC < handle
                         error('Unsupported value type %s', value)
                     end
             end
+        end
+
+        % Lay out a string array the way libdaec stores one, as DataEcon.jl and
+        % TimeSeriesEcon.m do: each element in UTF-8 followed by a zero byte,
+        % back to back, in column-major order.
+        function bytes = pack_strings(value)
+            if iscell(value)
+                if ~iscellstr(value)
+                    error('DAEC:NotAString', 'a cell array must hold only char rows to be stored as strings');
+                end
+                value = string(value);
+            end
+            value = string(value);
+            if any(ismissing(value(:)))
+                error('DAEC:MissingString', 'cannot store missing strings');
+            end
+            parts = cell(1, numel(value));
+            for k = 1:numel(value)
+                b = reshape(unicode2native(char(value(k)), 'UTF-8'), 1, []);
+                if any(b == 0)
+                    error('DAEC:EmbeddedZero', ...
+                        'string %d contains a zero character, which cannot be stored', k);
+                end
+                parts{k} = [b, uint8(0)];
+            end
+            bytes = [uint8.empty(1, 0), parts{:}];
         end
 
         function packed_names = pack_column_names(names)
@@ -376,6 +412,64 @@ classdef DAEC < handle
             end
         end
 
+        % Read `nelem` strings stored back to back, each in UTF-8 followed by a
+        % zero byte, into a column string array. `nbytes` is the size of the
+        % stored blob; pass [] when it isn't known (N-d arrays), and the buffer
+        % is then walked a byte at a time up to the nelem-th zero byte, so
+        % nothing past its end is read. Retypes val_ptr, like read_single_array.
+        function vals = read_strings(val_ptr, nelem, nbytes)
+            vals = strings(nelem, 1);
+            if nelem == 0
+                return
+            end
+            if ~isa(val_ptr, 'lib.pointer')
+                error('DAEC:NotALibPointer', ...
+                    'expected a lib.pointer to read strings from, got %s.', class(val_ptr));
+            end
+            if isempty(nbytes)
+                bytes = DAEC.scan_strings(val_ptr, nelem);
+            else
+                bytes = DAEC.read_typed_array(val_ptr, 'uint8', double(nbytes));
+            end
+            bytes = reshape(uint8(bytes), 1, []);
+            stops = find(bytes == 0);
+            if numel(stops) ~= nelem || stops(end) ~= numel(bytes)
+                error('DAEC:BadStrings', ...
+                    'expected %d zero-terminated strings in %d bytes', nelem, numel(bytes));
+            end
+            start = 1;
+            for k = 1:nelem
+                vals(k) = string(native2unicode(bytes(start:stops(k)-1), 'UTF-8'));
+                start = stops(k) + 1;
+            end
+        end
+
+        function bytes = scan_strings(val_ptr, nelem)
+            p = val_ptr;
+            if strcmp(p.DataType, 'voidPtrPtr')
+                % de_load_ndtseries_value hands back the data address
+                % through a pointer to a pointer
+                p = p.Value;
+            end
+            setdatatype(p, 'uint8Ptr', 1, 1);
+            bytes = zeros(1, 64, 'uint8');
+            n = 0;
+            found = 0;
+            while found < nelem
+                q = p + n;   % pointer arithmetic: the n-th byte
+                b = uint8(q.Value);
+                n = n + 1;
+                if n > numel(bytes)
+                    bytes(2 * numel(bytes)) = 0;   % grow
+                end
+                bytes(n) = b;
+                if b == 0
+                    found = found + 1;
+                end
+            end
+            bytes = bytes(1:n);
+        end
+
         % IEEE 754 half-precision (julia's Float16) bit patterns to double.
         %
         % matlab has no built-in half type (`half` needs a toolbox), so the 2-byte
@@ -464,7 +558,7 @@ classdef DAEC < handle
                     [~, data] = DAEC.call('get_uint64_array_from_voidptr', val_ptr, numel, data_ptr);
                     data = uint64(data);
                 case DAEC.enums.type_t.type_string
-                    error("Reading a vector/matrix of strings is not supported...")
+                    data = reshape(DAEC.read_strings(val_ptr, numel, nbytes), data_shape);
                 case DAEC.enums.type_t.type_complex
                     % a complex element is two floats, so 8 bytes when single
                     % precision and 16 when double

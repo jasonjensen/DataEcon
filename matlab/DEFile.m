@@ -216,6 +216,10 @@ classdef DEFile < handle
                 for f = fieldnames(val)'
                     write(de, f{1}, val.(f{1}), new_pid);
                 end
+            elseif iscellstr(val) || (ischar(val) && ismatrix(val) && size(val, 1) > 1)
+                % a cellstr, or a char matrix (one string per row), is stored
+                % as a string array; a 1-by-1 one as a single string
+                write(de, name, string(val), pid);
             elseif(isa(val, 'DESeries'))
                  [~] = store_daecseries(de, name, val, pid);
             elseif(isa(val, 'Series')) %iris tseries
@@ -230,7 +234,9 @@ classdef DEFile < handle
                 [~] = store_scalar(de, name, val, pid);
             elseif isvector(val) && ~ischar(val) && ~isstring(val) && size(val,2) == 1
                 [~] = store_matrix(de, name, val, pid);
-            elseif isnumeric(val) || islogical(val)
+            elseif isnumeric(val) || islogical(val) || isstring(val)
+                % string arrays are stored like numeric ones; a lone string
+                % went to store_scalar above
                 [~] = store_matrix(de, name, val, pid);
             elseif ischar(val) || isstring(val)
                 [~] = store_scalar(de, name, val, pid);
